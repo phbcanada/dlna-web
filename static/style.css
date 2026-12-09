@@ -378,18 +378,20 @@ input {
   font-weight: 600;
 }
 
-/* Panel label with its device chip right beside it (MEDIA SERVER on
-   Browse, OUTPUT on Play Queue). */
+/* Panel label with its device chip (MEDIA SERVER on Browse, OUTPUT on
+   Play Queue). The title grows to fill the space up to the header
+   actions, and the chip's auto margins center it in that free space. */
 .panel-title {
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 /* On a narrow panel the chip's value truncates rather than the chip
    wrapping its label. */
-.panel-title .chip { min-width: 0; }
+.panel-title .chip { min-width: 0; margin: 0 auto; }
 
 .panel-header-actions { display: flex; gap: 6px; align-items: center; }
 
