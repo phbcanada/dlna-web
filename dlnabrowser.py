@@ -403,9 +403,22 @@ class DLNABrowser:
                             # (different sizes/profiles); the first will do.
                             album_node = el.find(f'{{{self.NS_DIDL_UPNP}}}album')
                             art_node = el.find(f'{{{self.NS_DIDL_UPNP}}}albumArtURI')
+
+                            def text_of(node_tag):
+                                node = el.find(node_tag)
+                                return ((node.text or '').strip() or None) if node is not None else None
+
                             self.track_meta_by_uri[uri] = {
                                 'album': album_node.text if album_node is not None else None,
                                 'album_art_uri': ((art_node.text or '').strip() or None) if art_node is not None else None,
+                                # Info-popup only. These are all MiniDLNA
+                                # sends beyond the above (checked across the
+                                # whole library): no album artist, composer
+                                # or disc number.
+                                'track_number': text_of(f'{{{self.NS_DIDL_UPNP}}}originalTrackNumber'),
+                                'genre': text_of(f'{{{self.NS_DIDL_UPNP}}}genre'),
+                                'date': text_of('{http://purl.org/dc/elements/1.1/}date'),
+                                'description': text_of('{http://purl.org/dc/elements/1.1/}description'),
                             }
                         items.append(('file', {
                             'id': el.attrib.get('id'),
@@ -450,9 +463,18 @@ class DLNABrowser:
                         continue
                     album_m = re.search(r'<upnp:album>([^<]*)</upnp:album>', block)
                     art_m = re.search(r'<upnp:albumArtURI[^>]*>([^<]*)</upnp:albumArtURI>', block)
+
+                    def tag_text(tag):
+                        m = re.search(rf'<{tag}>([^<]*)</{tag}>', block)
+                        return (html.unescape(m.group(1)).strip() or None) if m else None
+
                     self.track_meta_by_uri[res_m.group(1)] = {
                         'album': html.unescape(album_m.group(1)) if album_m else None,
                         'album_art_uri': (html.unescape(art_m.group(1)).strip() or None) if art_m else None,
+                        'track_number': tag_text('upnp:originalTrackNumber'),
+                        'genre': tag_text('upnp:genre'),
+                        'date': tag_text('dc:date'),
+                        'description': tag_text('dc:description'),
                     }
 
             self.cache[container_id] = items
@@ -479,6 +501,36 @@ class DLNABrowser:
             'album': meta.get('album'),
             'album_art_uri': meta.get('album_art_uri'),
             'tech': tech_summary(self.res_attrs_by_uri.get(uri)),
+        }
+
+    def track_info_for_uri(self, uri):
+        """Everything known about `uri` for the track info popup: the
+        display metadata above plus genre, date, track number, comment,
+        and the file details from <res>. Only fetched when the popup
+        opens, so none of it rides on the 1-second playback tick. Any
+        field may be None."""
+        meta = self.track_meta_by_uri.get(uri) or {}
+        res = self.res_attrs_by_uri.get(uri) or {}
+        try:
+            size = int(res.get('size', ''))
+        except ValueError:
+            size = None
+        # MiniDLNA sends "0:03:22.004"; drop the milliseconds and a
+        # leading "0:" hour for display.
+        duration = re.sub(r'\.\d+$', '', res.get('duration') or '') or None
+        if duration and duration.startswith('0:'):
+            duration = duration[2:]
+        return {
+            'album': meta.get('album'),
+            'album_art_uri': meta.get('album_art_uri'),
+            'track_number': meta.get('track_number'),
+            'genre': meta.get('genre'),
+            'date': meta.get('date'),
+            'description': meta.get('description'),
+            'duration': duration,
+            'size_bytes': size,
+            'tech': tech_summary(res),
+            'uri': uri,
         }
 
     def count_tracks(self, container_id):

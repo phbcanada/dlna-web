@@ -279,6 +279,19 @@ def api_browse_back():
     return jsonify(_browse_payload(items))
 
 
+@app.route("/api/track_info")
+def api_track_info():
+    """Full metadata for the queue's current track, for the info popup.
+    Title and artist come from the queue entry (browse-time DIDL, the
+    same source the now-playing strip uses); the rest is looked up by
+    URI. No renderer needed: it's library data."""
+    current = state.queue.current_track()
+    if not current:
+        return jsonify({"error": "No current track."}), 404
+    info = state.browser.track_info_for_uri(current.get("uri"))
+    return jsonify({"title": current.get("title"), "artist": current.get("artist"), **info})
+
+
 # ----------------------------------------------------------------------
 # Queue
 # ----------------------------------------------------------------------

@@ -629,6 +629,27 @@ document.addEventListener("keydown", (e) => {
     active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable
   );
 
+  // While the track info popup is open it owns the keyboard: Esc or i
+  // close it, and no other shortcut (Space, arrows, q) reaches the
+  // player behind it. Keys keep their native behavior, so Tab, Enter on
+  // the close button and scrolling still work.
+  if (el("trackinfo")) {
+    if (e.key === "Escape" || (e.key === "i" && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+      e.preventDefault();
+      closeTrackInfo();
+    }
+    return;
+  }
+
+  if (e.key === "i") {
+    // Same rules as q below: letters type normally in text fields, and
+    // modified keys belong to the browser or OS.
+    if (isTextInput || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+    e.preventDefault();
+    openTrackInfo();
+    return;
+  }
+
   if (e.key === "Escape") {
     if (isBrowseSearch) {
       clearBrowseSearch();
@@ -993,6 +1014,140 @@ el("np-art-img").addEventListener("error", () => {
   el("np-art-placeholder").hidden = false;
 });
 
+// ---------------------------------------------------------------------
+// Track info popup
+// ---------------------------------------------------------------------
+// Modeled on LocalMonitor's log viewer: built on open, removed on close,
+// Esc / backdrop / ✕ close it. Data comes from /api/track_info when it
+// opens (not from the 1-second tick), and is fetched again if the track
+// changes while it's open (see applyTick()). Rows the media server
+// doesn't supply are left out rather than shown blank.
+let tickTrackKey = null;
+
+function closeTrackInfo() {
+  const v = el("trackinfo");
+  if (!v) return;
+  v.remove();
+  el("info-btn").focus();
+}
+
+function openTrackInfo() {
+  if (el("info-btn").disabled) return;
+  closeTrackInfo();
+  const v = document.createElement("div");
+  v.id = "trackinfo";
+  v.innerHTML = `<div class="ti" role="dialog" aria-modal="true" aria-label="Track info">
+    <div class="ti-top"><b>TRACK INFO</b>
+      <button class="btn-icon ti-close" title="Close (Esc)">✕</button></div>
+    <div class="ti-content"><div class="ti-msg">Loading…</div></div></div>`;
+  document.body.appendChild(v);
+  v.addEventListener("click", (e) => {
+    if (e.target === v || e.target.closest(".ti-close")) closeTrackInfo();
+  });
+  v.querySelector(".ti-close").focus();
+  loadTrackInfo(v);
+}
+
+async function loadTrackInfo(v) {
+  const content = v.querySelector(".ti-content");
+  let info;
+  try {
+    info = await apiGet("/api/track_info");
+  } catch (e) {
+    if (v.isConnected) {
+      content.innerHTML = "";
+      const msg = document.createElement("div");
+      msg.className = "ti-msg error";
+      msg.textContent = e.message;
+      content.appendChild(msg);
+    }
+    return;
+  }
+  if (v.isConnected) renderTrackInfo(content, info);
+}
+
+function formatBytes(n) {
+  if (n == null) return null;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// MiniDLNA pads a year-only tag to YYYY-01-01, which is nearly always
+// what that means; show just the year then.
+function formatTrackDate(d) {
+  if (!d) return null;
+  return /^\d{4}-01-01$/.test(d) ? d.slice(0, 4) : d;
+}
+
+function renderTrackInfo(content, info) {
+  content.innerHTML = "";
+  const body = document.createElement("div");
+  body.className = "ti-body";
+
+  const art = document.createElement("div");
+  art.className = "ti-art";
+  art.textContent = "♪";
+  if (info.album_art_uri) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.addEventListener("load", () => { art.textContent = ""; art.appendChild(img); });
+    img.src = info.album_art_uri;
+  }
+  body.appendChild(art);
+
+  const main = document.createElement("div");
+  const title = document.createElement("div");
+  title.className = "ti-title";
+  title.textContent = info.title || "Untitled";
+  main.appendChild(title);
+
+  const addList = (rows, cls) => {
+    const dl = document.createElement("dl");
+    if (cls) dl.className = cls;
+    for (const [label, value] of rows) {
+      if (value == null || value === "") continue;
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      if (value instanceof Node) dd.appendChild(value); else dd.textContent = value;
+      dl.append(dt, dd);
+    }
+    if (dl.children.length) main.appendChild(dl);
+  };
+
+  // Comments are sometimes a source URL (archive.org downloads); make
+  // those clickable.
+  let comment = info.description;
+  if (comment && /^https?:\/\/\S+$/.test(comment)) {
+    const a = document.createElement("a");
+    a.href = comment;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = comment;
+    comment = a;
+  }
+
+  addList([
+    ["Artist", info.artist],
+    ["Album", info.album],
+    ["Track", info.track_number],
+    ["Genre", info.genre],
+    ["Year", formatTrackDate(info.date)],
+    ["Duration", info.duration],
+    ["Comment", comment],
+  ]);
+  addList([
+    ["Format", info.tech],
+    ["Size", formatBytes(info.size_bytes)],
+    ["URL", info.uri],
+  ], "ti-file");
+
+  body.appendChild(main);
+  content.appendChild(body);
+}
+
+el("info-btn").addEventListener("click", openTrackInfo);
+
 function applyTick(tick) {
   if (!ledBarBuilt) buildLedBar();
 
@@ -1007,6 +1162,19 @@ function applyTick(tick) {
   el("np-album").textContent = hasTrack ? (tick.album || "") : "";
   el("np-tech").textContent = hasTrack ? (tick.tech || "") : "";
   setAlbumArt(hasTrack ? (tick.album_art_uri || null) : null);
+
+  // Info button follows the strip: usable only while a track is shown.
+  // An open popup is refreshed when the track changes, closed when
+  // playback stops.
+  el("info-btn").disabled = !hasTrack;
+  const trackKey = hasTrack ? [tick.title, tick.artist, tick.album].join("\u0000") : null;
+  if (trackKey !== tickTrackKey) {
+    tickTrackKey = trackKey;
+    const v = el("trackinfo");
+    if (v) {
+      if (trackKey) loadTrackInfo(v); else closeTrackInfo();
+    }
+  }
 
   el("position-code").textContent = tick.position || "00:00:00";
   el("duration-code").textContent = tick.duration || "00:00:00";
