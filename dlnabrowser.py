@@ -91,6 +91,37 @@ def parse_didl_duration(value):
 
 # MIME type (from protocolInfo) -> short format label for the now-playing
 # readout. Anything unlisted falls back to its subtype, uppercased.
+# An "&" that doesn't start one of XML's five named entities or a
+# numeric character reference.
+_BARE_AMP = re.compile(r'&(?!(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9A-Fa-f]+);)')
+
+
+def parse_didl(result_xml, container_id=None):
+    """Parses a Browse result's DIDL-Lite, repairing one known MiniDLNA
+    defect if the first attempt fails.
+
+    MiniDLNA cuts long comments (dc:description) at about 384 bytes, and
+    it cuts the already-escaped text, so a comment can end in a partial
+    entity such as "&q" (from "&quot;"). One such cut makes the whole
+    listing invalid XML, and the regex fallback in browse_container()
+    then paired titles with the wrong files (7 of 21 tracks, seen in a
+    SoundCloud folder). Escaping any "&" that doesn't start a valid
+    entity turns "&q" into literal text and changes nothing in a valid
+    listing. Raises if the repair doesn't help, so the fallback still
+    runs for other problems."""
+    try:
+        return ET.fromstring(result_xml)
+    except ET.ParseError as first_error:
+        repaired = _BARE_AMP.sub('&amp;', result_xml)
+        if repaired == result_xml:
+            raise
+        root = ET.fromstring(repaired)
+        logger.warning(f"Repaired invalid DIDL from the media server in container "
+                       f"'{container_id}' ({first_error}): escaped a stray '&', "
+                       f"probably a comment the server cut off mid-entity.")
+        return root
+
+
 _FORMAT_LABELS = {
     "audio/mpeg": "MP3",
     "audio/flac": "FLAC", "audio/x-flac": "FLAC",
@@ -368,7 +399,7 @@ class DLNABrowser:
 
             items = []
             try:
-                didl_root = ET.fromstring(result_xml)
+                didl_root = parse_didl(result_xml, container_id)
                 for el in didl_root:
                     tag = el.tag.split('}')[-1]
                     if tag == 'container':
