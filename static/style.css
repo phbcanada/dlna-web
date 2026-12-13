@@ -1121,7 +1121,9 @@ body:not(.kbd-nav) .row:hover:not(.active) .row-title { color: var(--led-green);
   font-size: 13.5px;
 }
 .ti dt { color: var(--text-dim); text-align: right; }
-.ti dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+/* pre-line keeps line breaks from the tags (multi-line comments) while
+   still wrapping long lines and collapsing runs of spaces. */
+.ti dd { margin: 0; color: var(--text); overflow-wrap: anywhere; white-space: pre-line; }
 .ti dd a { color: var(--led-green); }
 /* File details: secondary, so smaller, monospace and dimmer, set off
    by a rule. */
