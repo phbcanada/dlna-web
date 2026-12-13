@@ -231,6 +231,10 @@ class DLNARenderer:
             if sink_node is not None and sink_node.text:
                 self.sink_protocol_info = [p.strip() for p in sink_node.text.split(",") if p.strip()]
                 logger.info(f"Renderer reports {len(self.sink_protocol_info)} supported playback format(s).")
+                # Logged in full so a track the renderer refuses can be
+                # checked against what it claims to play (the GGMM stops
+                # an AAC .m4a the moment it's loaded).
+                logger.info("Renderer playback formats: " + ", ".join(self.sink_protocol_info))
         except Exception as e:
             logger.debug(f"GetProtocolInfo not available (not used for anything critical): {e}")
 

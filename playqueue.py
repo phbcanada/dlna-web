@@ -741,6 +741,13 @@ class PlaybackSession:
         # facade, which keeps sending a bare <res>.
         self.res_attrs_lookup = None
 
+        # What was last pushed to the renderer, and when. Diagnostic
+        # only: logged when a stop is confirmed, so a track the renderer
+        # refuses (stopped a fraction of a second after loading) stands
+        # out from a real end of track.
+        self.loaded_track = None
+        self.loaded_at = None
+
     # ------------------------------------------------------------------
     # Playback -- reads queue state via Queue's data methods, then acts
     # on the renderer based on what comes back
@@ -754,6 +761,12 @@ class PlaybackSession:
         res_attrs = self.res_attrs_lookup(track['uri']) if self.res_attrs_lookup else None
         ok = self.renderer.play_uri(track['uri'], track['title'], res_attrs)
         if ok:
+            self.loaded_track = {
+                "title": track['title'],
+                "uri": track['uri'],
+                "protocol_info": (res_attrs or {}).get("protocolInfo"),
+            }
+            self.loaded_at = time.monotonic()
             self.was_playing = True
             logger.info(f"Now playing: {track['title']}")
         else:
@@ -819,6 +832,17 @@ class PlaybackSession:
         elif result["stop"]:
             self.stop()
 
+    def _describe_loaded_track(self):
+        """One-line summary of the last track pushed to the renderer and
+        how long ago, for the confirmed-stop log lines."""
+        if not self.loaded_track or self.loaded_at is None:
+            return "no track recorded as loaded"
+        t = self.loaded_track
+        return (
+            f"'{t['title']}' was loaded {time.monotonic() - self.loaded_at:.2f}s ago "
+            f"[{t['protocol_info'] or 'no res attributes'}] {t['uri']}"
+        )
+
     def handle_stopped_notification(self):
         """Called by the GENA handler when a NOTIFY reports the
         transport moving from playing to stopped -- rather than trusting
@@ -837,7 +861,8 @@ class PlaybackSession:
         if confirmed_state in ("PLAYING", "TRANSITIONING"):
             logger.info(
                 f"Stopped-notification probe found the renderer actually "
-                f"{confirmed_state} -- treating the notification as stale, not advancing."
+                f"{confirmed_state} -- treating the notification as stale, not advancing. "
+                f"{self._describe_loaded_track()}"
             )
             self.was_playing = True
             return
@@ -853,7 +878,10 @@ class PlaybackSession:
             )
             self.was_playing = True
             return
-        logger.info(f"Stopped-notification probe confirmed {confirmed_state} -- advancing queue.")
+        logger.info(
+            f"Stopped-notification probe confirmed {confirmed_state} -- advancing queue. "
+            f"{self._describe_loaded_track()}"
+        )
         self.next()
 
     def prev(self):
@@ -1073,6 +1101,7 @@ class PlaybackSession:
                     elif state in ("STOPPED", "NO_MEDIA_PRESENT", "PAUSED_PLAYBACK"):
                         if self.was_playing and state != "PAUSED_PLAYBACK":
                             self.was_playing = False
+                            logger.info(f"Polling saw {state} -- advancing queue. {self._describe_loaded_track()}")
                             self.next()
                     # state == "UNKNOWN" (renderer unreachable): nothing to
                     # do here: AppState's ticker thread is responsible for
