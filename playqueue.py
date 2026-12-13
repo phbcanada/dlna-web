@@ -217,7 +217,7 @@ class Queue:
         # the order they were played), and advance() randomly picks from
         # whatever's left. No auto-loop -- once everything's been
         # played, advance() reports "stop", same as linear playback
-        # reaching the end of the queue.
+        # completing its pass (see pass_start_idx).
         self.shuffle_enabled = False
         self.shuffle_history = []
         # True right after a full shuffle pass finishes (all tracks
@@ -226,6 +226,18 @@ class Queue:
         # shuffle pass (a new random pick) instead of just replaying
         # whatever track happened to be current when the pass ended.
         self.shuffle_exhausted = False
+
+        # A "pass" is one run through every track in the queue, starting
+        # wherever playback began. None means no pass is in progress:
+        # the queue has never been played since it was reset (renderer
+        # selected/lost, cleared) or the last pass finished. Linear
+        # advance() wraps from the last track to track 0 and stops when
+        # it gets back to this index, so starting playback at any track
+        # still plays all of them. Shuffle doesn't need the index itself
+        # (it picks from whatever hasn't played), only the None-or-not:
+        # Play with no pass in progress picks a random first track
+        # instead of always starting at track 0.
+        self.pass_start_idx = None
 
     # ------------------------------------------------------------------
     # Web-facing helpers
@@ -278,16 +290,33 @@ class Queue:
             self.shuffle_enabled = bool(enabled)
             self.shuffle_history = []
             self.shuffle_exhausted = False
+            # Mid-pass, the old start index means nothing to the new mode
+            # (shuffle may have played tracks in any order), so a pass in
+            # progress restarts from the current track: switching to
+            # linear then plays everything once from here.
+            if self.pass_start_idx is not None:
+                self.pass_start_idx = self.current_idx
             logger.info(f"Shuffle {'enabled' if self.shuffle_enabled else 'disabled'}.")
         self._publish_queue_status()
+
+    def _begin_pass_if_needed(self):
+        """Caller must hold self.lock. Called whenever a track is about
+        to start playing: if no pass is in progress, the current track
+        becomes the start of a new one."""
+        if self.pass_start_idx is None and 0 <= self.current_idx < len(self.queue):
+            self.pass_start_idx = self.current_idx
+            logger.info(f"Starting a pass through the queue at track {self.current_idx + 1}.")
 
     def _mark_played_for_shuffle(self, idx):
         """Caller must hold self.lock. Records idx as "already played"
         this shuffle session -- called whenever current_idx is about to
         move away from it, whether via advance(), a manual jump_to(), or
         the natural end-of-track auto-advance (which also just calls
-        advance()). Only meaningful while shuffle is on."""
-        if self.shuffle_enabled and 0 <= idx < len(self.queue):
+        advance()). Only meaningful while shuffle is on. With no pass in
+        progress the cursor track never played (e.g. track 0 right after
+        reset_position()), so it isn't marked -- otherwise clicking a
+        track on a fresh queue would skip track 0 for the whole pass."""
+        if self.shuffle_enabled and self.pass_start_idx is not None and 0 <= idx < len(self.queue):
             self.shuffle_history.append(idx)
 
     def _reindex_shuffle_history_after_removal(self, removed_index):
@@ -318,6 +347,7 @@ class Queue:
             self.current_idx = 0 if self.queue else -1
             self.shuffle_history = []
             self.shuffle_exhausted = False
+            self.pass_start_idx = None
         self._publish_queue_status()
 
     def jump_to(self, index):
@@ -333,29 +363,37 @@ class Queue:
             if index != self.current_idx:
                 self._mark_played_for_shuffle(self.current_idx)
             self.current_idx = index
+            # Clicking a track means "start here and play everything",
+            # so it always starts a new pass, even mid-pass. (Shuffle
+            # keeps its history; only None-or-not matters there.)
+            self.pass_start_idx = index
             track = dict(self.queue[self.current_idx])
         self._publish_queue_status()
         return {"ok": True, "track": track}
 
     def prepare_for_play(self):
         """Called when Play is pressed. Picks the track that should
-        start playing: a fresh shuffle pick if the previous pass just
-        finished, current_idx if one's already set, or track 0 if
+        start playing: a random pick if shuffle is on and no pass is in
+        progress (never played since reset, or the previous pass
+        finished), current_idx if one's already set, or track 0 if
         nothing's current yet. Returns the track dict, or None if the
         queue is empty."""
         with self.lock:
             if not self.queue:
                 return None
-            if self.shuffle_enabled and self.shuffle_exhausted:
-                # A full shuffle pass just finished (see advance()).
+            if self.shuffle_enabled and (self.pass_start_idx is None or self.shuffle_exhausted):
                 # Start a genuinely fresh pass -- a new random pick --
-                # rather than just replaying whatever track happened to
-                # be current when the pass ended.
+                # rather than always starting at track 0 (where
+                # reset_position() leaves the cursor) or replaying
+                # whatever track was current when the last pass ended.
                 self.shuffle_exhausted = False
+                self.shuffle_history = []
+                self.pass_start_idx = None
                 self.current_idx = random.choice(range(len(self.queue)))
                 logger.info("Shuffle: starting a fresh pass.")
             elif self.current_idx == -1:
                 self.current_idx = 0
+            self._begin_pass_if_needed()
             track = dict(self.queue[self.current_idx])
         self._publish_queue_status()
         return track
@@ -385,12 +423,27 @@ class Queue:
                     self._publish_queue_status()
                     return {"track": None, "stop": False, "no_op": True}
                 result = self._shuffle_advance()
-            elif self.current_idx + 1 < len(self.queue):
-                self.current_idx += 1
-                result = {"track": dict(self.queue[self.current_idx]), "stop": False}
-            else:
+                if result["track"] is not None:
+                    self._begin_pass_if_needed()
+            elif not self.queue:
                 logger.info("End of play queue reached.")
                 result = {"track": None, "stop": True}
+            else:
+                # Wraps from the last track to track 0, so a pass that
+                # started mid-queue still plays every track; it ends when
+                # it gets back to where it started.
+                next_idx = (self.current_idx + 1) % len(self.queue)
+                if self.pass_start_idx is not None and next_idx == self.pass_start_idx:
+                    logger.info("Played every track in the queue -- end of pass.")
+                    # Leave the cursor on the start track, so Play
+                    # replays the same loop.
+                    self.current_idx = self.pass_start_idx
+                    self.pass_start_idx = None
+                    result = {"track": None, "stop": True}
+                else:
+                    self.current_idx = next_idx
+                    self._begin_pass_if_needed()
+                    result = {"track": dict(self.queue[self.current_idx]), "stop": False}
         self._publish_queue_status()
         return result
 
@@ -407,6 +460,7 @@ class Queue:
             logger.info("Shuffle: all tracks in the queue have been played.")
             self.shuffle_history = []
             self.shuffle_exhausted = True
+            self.pass_start_idx = None
             return {"track": None, "stop": True}
         self.current_idx = random.choice(remaining)
         return {"track": dict(self.queue[self.current_idx]), "stop": False}
@@ -415,9 +469,10 @@ class Queue:
         """Moves to the previous track (linear or shuffle). Does not play
         anything -- returns {"track": dict, "stop": False} or
         {"track": None, "stop": False, "no_op": True} when already at
-        the first track / no shuffle history to go back to (deliberately
-        never "stop"s -- there's nothing to stop, playback just doesn't
-        move)."""
+        the track this pass started on / no shuffle history to go back
+        to (deliberately never "stop"s -- there's nothing to stop,
+        playback just doesn't move). Linear retreat wraps from track 0
+        to the last track, mirroring advance()."""
         with self.lock:
             if self.shuffle_enabled:
                 if self.shuffle_history:
@@ -431,12 +486,15 @@ class Queue:
                     # follow-up Play still starts a fresh pass correctly.
                     logger.info("No earlier shuffle history to go back to.")
                     result = {"track": None, "stop": False, "no_op": True}
-            elif self.current_idx > 0:
-                self.current_idx -= 1
-                result = {"track": dict(self.queue[self.current_idx]), "stop": False}
-            else:
-                logger.info("Already at the first track.")
+            elif not self.queue:
                 result = {"track": None, "stop": False, "no_op": True}
+            elif self.pass_start_idx is not None and self.current_idx == self.pass_start_idx:
+                logger.info("Already at the track this pass started on.")
+                result = {"track": None, "stop": False, "no_op": True}
+            else:
+                self.current_idx = (self.current_idx - 1) % len(self.queue)
+                self._begin_pass_if_needed()
+                result = {"track": dict(self.queue[self.current_idx]), "stop": False}
         self._publish_queue_status()
         return result
 
@@ -449,6 +507,7 @@ class Queue:
             self.current_idx = -1
             self.shuffle_history = []
             self.shuffle_exhausted = False
+            self.pass_start_idx = None
             logger.info("Queue cleared.")
         self._publish_queue_status()
 
@@ -482,7 +541,10 @@ class Queue:
         with self.lock:
             insert_pos = self.current_idx + 1 if self.current_idx != -1 else 0
             self.queue.insert(insert_pos, track_item)
+            if self.pass_start_idx is not None and self.pass_start_idx >= insert_pos:
+                self.pass_start_idx += 1
             self.current_idx = insert_pos
+            self._begin_pass_if_needed()
             track = dict(self.queue[self.current_idx])
         self._publish_queue_status()
         return track
@@ -508,12 +570,38 @@ class Queue:
             logger.info(f"Removed from queue: {removed.get('title', 'Unknown')}")
             self._reindex_shuffle_history_after_removal(index)
 
+            # Keep the pass start pointing at the same track. If the start
+            # track itself is removed, whichever track slides into its
+            # position (wrapping to 0 if it was last) becomes the start.
+            removing_pass_start = (index == self.pass_start_idx)
+            if self.pass_start_idx is not None:
+                if index < self.pass_start_idx:
+                    self.pass_start_idx -= 1
+                elif removing_pass_start:
+                    self.pass_start_idx = index if index < len(self.queue) else 0
+
             advance_track = None
             should_stop = False
 
             if not self.queue:
                 self.current_idx = -1
+                self.pass_start_idx = None
                 should_stop = True
+            elif removing_current and self.pass_start_idx is not None and not self.shuffle_enabled:
+                # Linear, mid-pass: the next track is the one that slid
+                # into this position, wrapping to 0 if it was the last
+                # row, same as advance() -- unless that's where the pass
+                # started (and it isn't just the replacement for a
+                # removed start track), which ends the pass.
+                next_idx = index if index < len(self.queue) else 0
+                if next_idx == self.pass_start_idx and not removing_pass_start:
+                    logger.info("Removed the current track -- every other track in this pass has played.")
+                    self.current_idx = self.pass_start_idx
+                    self.pass_start_idx = None
+                    should_stop = True
+                else:
+                    self.current_idx = next_idx
+                    advance_track = dict(self.queue[self.current_idx])
             elif removing_current:
                 if index < len(self.queue):
                     # The track that followed it has slid into this same
