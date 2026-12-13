@@ -151,39 +151,47 @@ MiniDLNA's specific default views.
 Deliberately does **not** reorder the queue itself -- the displayed list,
 what "Queue All" would save, and `remove_at()`'s index bookkeeping all
 assume a stable, insertion-ordered list, so shuffle only changes what
-Next/Previous actually pick, not what's shown. Turning shuffle off is
-therefore instant and exact: nothing was touched, so there's nothing to
-restore.
+Next/Previous actually pick, not what's shown (see Playback cycles
+below). Turning shuffle off is therefore instant and exact: the list was
+never touched, so there's nothing to restore.
 
-Implementation is a played-tracks history (`PlayQueue.shuffle_history`),
-not a precomputed shuffled order -- Next marks the current track played
-and randomly picks one of whatever's left; Previous retraces that same
-history backwards (real "go back to what I actually just heard", not
-"undo the last random pick"); manually clicking a track in the queue
-panel also marks whatever you were on as played, so shuffle won't hand
-it back to you later in the same session. No auto-loop: once everything
-in the queue has been played, Next stops, the same as linear playback
-reaching the end of the queue.
+## Playback cycles
 
-Turning shuffle on or off always starts a fresh history -- re-enabling it
-later in the same session doesn't resume a stale partial shuffle from
-before. Removing a track from the queue reindexes `shuffle_history` the
-same way `remove_at()` already reindexes `current_idx`, so deleting an
-unrelated track can't corrupt what's still considered "already played."
+Playback runs in **cycles**: one cycle plays every track in the queue
+once, then stops. `Queue.played` lists the tracks played this cycle (in
+order), and the same list serves both linear and shuffle playback.
 
-**When a full pass finishes**, playback stops (as above) and
-`shuffle_history` is cleared immediately -- but pressing **Next** again
-stays deliberately inert (logs "this pass is finished," nothing else
-happens) rather than silently starting over. Only pressing **Play**
-starts a genuinely fresh pass, picking a new random starting track. This
-split matters: if bare Next also restarted things, repeatedly clicking it
-would function as an implicit auto-loop, which this feature specifically
-does not do. `PlayQueue.shuffle_exhausted` is the flag behind this --
-set the moment a pass completes, cleared by `play()` (starts fresh),
-`play_at()` (a manual pick is its own explicit re-engagement), toggling
-shuffle, or clearing the queue -- but deliberately *not* by `next()`/
-`prev()` themselves, since a no-op Next/Previous while already exhausted
-shouldn't erase the flag a follow-up Play still needs to see.
+- **Clicking a track** starts a new cycle there. Without shuffle, play
+  runs to the end of the queue, wraps to track 0 and stops just before
+  the clicked track.
+- **Next**, and a track ending on its own, mark the current track played
+  and move on: linear to the following track (wrapping to 0), shuffle to
+  a random unplayed one. If the linear next track has already played, or
+  shuffle has nothing left, the cycle is over and playback stops.
+- **Previous** leaves the current track unplayed and goes back one,
+  unmarking that track too: linear to the previous index (stopping at
+  track 0, no wrap), shuffle back through what actually played.
+- **Removing the current track** skips forward the same way, without
+  marking it -- but only starts the next track if something was playing
+  or paused.
+- **Adding tracks**: with shuffle on, new tracks simply join the unplayed
+  pool. Without shuffle, everything from the current track onward is
+  unmarked so the loop reaches the new tracks even if it already wrapped
+  (some tracks may play twice -- accepted, to keep it simple).
+- **Play** resumes when paused. When stopped mid-cycle it replays the
+  current track. With no cycle running (nothing played since a renderer
+  was selected or the queue cleared, or the last cycle finished) it starts
+  a fresh one: on a random track with shuffle on, otherwise at the track
+  the last loop started from (track 0 on a fresh queue).
+- With no cycle running, **Next/Previous do nothing**: only Play or a
+  click starts a cycle, so repeatedly pressing Next can't quietly turn
+  into an auto-loop.
+- **Turning shuffle on** keeps the cycle's played marks. **Turning it
+  off** clears them and carries on as if the current track had just been
+  clicked.
+- Removing any track reindexes `played` the same way `current_idx` is
+  reindexed, so deleting an unrelated track can't change what counts as
+  played.
 
 ## Running it as a boot-time service (recommended for the Pi)
 
