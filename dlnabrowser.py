@@ -390,13 +390,16 @@ class DLNABrowser:
                             }
                         class_node = el.find(f'{{{self.NS_DIDL_UPNP}}}class')
                         upnp_class = class_node.text if class_node is not None else None
-                        # upnp:artist is the standard performer tag; some
-                        # servers only populate dc:creator instead (which
-                        # is really "author", but commonly stands in for
-                        # artist on music items), so fall back to that.
-                        artist_node = el.find(f'{{{self.NS_DIDL_UPNP}}}artist')
-                        if artist_node is None:
-                            artist_node = el.find('{http://purl.org/dc/elements/1.1/}creator')
+                        # Track artist first. MiniDLNA puts the file's
+                        # ALBUM artist in upnp:artist when it has one
+                        # ("VA" on compilations) and the track artist in
+                        # dc:creator -- confirmed against the files' own
+                        # tags. Without an album artist both hold the
+                        # track artist. Other servers may send only
+                        # upnp:artist, so that's the fallback.
+                        artist_node = el.find('{http://purl.org/dc/elements/1.1/}creator')
+                        if artist_node is None or not (artist_node.text or '').strip():
+                            artist_node = el.find(f'{{{self.NS_DIDL_UPNP}}}artist')
                         artist = artist_node.text if artist_node is not None else None
                         if uri:
                             # A server may list several albumArtURI
@@ -449,7 +452,8 @@ class DLNABrowser:
                         k: html.unescape(v) for k, v in re.findall(r'([A-Za-z][\w.-]*)="([^"]*)"', res_attrs)
                     }
                     items.append(('file', {
-                        'id': fid, 'title': ftitle, 'artist': uartist or dcreator or None, 'uri': furi,
+                        # Track artist first; see the ElementTree path above.
+                        'id': fid, 'title': ftitle, 'artist': dcreator or uartist or None, 'uri': furi,
                         'media_type': classify_media_type(uclass or None, protocol_info),
                         'duration_seconds': parse_didl_duration(dur_match.group(1) if dur_match else None),
                     }))
