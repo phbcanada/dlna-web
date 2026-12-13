@@ -116,7 +116,10 @@ def parse_didl(result_xml, container_id=None):
         if repaired == result_xml:
             raise
         root = ET.fromstring(repaired)
-        logger.warning(f"Repaired invalid DIDL from the media server in container "
+        # INFO, not WARNING: each one is a known, repaired case, and one
+        # cut comment shows up in every view that lists the track (folder,
+        # artist, album, genre...), about 20 lines per boot.
+        logger.info(f"Repaired invalid DIDL from the media server in container "
                        f"'{container_id}' ({first_error}): escaped a stray '&', "
                        f"probably a comment the server cut off mid-entity.")
         return root
