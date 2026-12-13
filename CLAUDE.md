@@ -47,7 +47,7 @@ There is no committed test suite and no linter config.
 | `logging_setup.py` | Root logging plus broadcast handler (in-memory `LOG_BUFFER` + `log` SSE events). |
 | `config.py` | JSON settings: `renderer_desc_url`, `active_playlist`. |
 | `controller.py`, `main.py` | Original CLI. Keep it working; don't break the `PlayQueue` facade. |
-| `repair_playlists.py` | Standalone tool: re-resolves stale `MediaItems/<n>` addresses in saved playlists by folder + title (report-only unless `--write`). |
+| `repair_playlists.py` | Standalone tool: rewrites stale `MediaItems/<n>` addresses in saved playlist files, using the same matcher as playlist loading (`DLNABrowser.resolve_playlist_entry()`). Report-only unless `--write`. |
 | `templates/index.html`, `static/app.js`, `static/style.css` | Vanilla JS/CSS frontend. No build step, no framework. |
 | `dlna-web.service` | systemd unit (waitress with `--threads=8` because each open SSE stream holds a thread, `append:` log redirection; see comments for why). |
 
@@ -57,6 +57,7 @@ Key invariants:
 - `select_renderer()` issues an unconditional `stop()` before creating a new session.
 - Exactly one process must serve requests (shared in-memory state + SSE). Never use multi-process workers.
 - The library is crawled once at boot. There is no rescan; adding or removing files means a restart.
+- MiniDLNA addresses (`MediaItems/<n>`) are database rows and change when a file is replaced, moved or re-added. Saved playlists store them, so `Queue.load_playlist()` re-finds each entry by folder path + title (`DLNABrowser.resolve_playlist_entry()`, via `queue.playlist_entry_resolver`). Loading never rewrites the `.m3u`.
 - `QUEUE_TRACK_LIMIT` is enforced server-side in both `api_queue_add_folder()` and `api_queue_add_specific_folder()`. The disabled UI button is a convenience, not the guarantee.
 
 ## Code conventions (follow these consistently)

@@ -183,6 +183,40 @@ def tech_summary(res_attrs):
     return " · ".join(parts) or None
 
 
+# Breadcrumb names left out of saved playlist paths (see
+# DLNABrowser._get_relative_path()), so a saved "Browse Folders/SoundCloud"
+# really lives at Browse Folders/music/SoundCloud.
+PLAYLIST_SKIPPED_FOLDERS = ("root", "music", "folders", "audio")
+
+# Lengths within this many seconds count as the same track when matching a
+# playlist entry. MiniDLNA reports milliseconds; #EXTINF rounds to seconds.
+PLAYLIST_LENGTH_TOLERANCE = 3
+
+
+def _norm_title(s):
+    return (s or "").strip().casefold()
+
+
+def _pick_by_length(candidates, length):
+    """Among same-title file items, the one whose length is closest to
+    `length`. Returns (item, None), or (None, reason) when it can't
+    choose confidently."""
+    if length is None or length < 0:
+        if len(candidates) == 1:
+            return candidates[0], None
+        return None, f"{len(candidates)} tracks with that title and no saved length to choose by"
+
+    def diff(item):
+        d = item.get("duration_seconds")
+        return abs(d - length) if d is not None else float("inf")
+
+    best = min(candidates, key=diff)
+    if diff(best) > PLAYLIST_LENGTH_TOLERANCE:
+        return None, (f"title matches but length differs "
+                      f"(saved {length}s, found {best.get('duration_seconds')}s)")
+    return best, None
+
+
 class DLNABrowser:
     """Handles parsing the media tree from UPnP/DLNA media servers."""
     DEFAULT_DESC_URL = "http://192.168.132.5:8200/rootDesc.xml"
@@ -205,6 +239,7 @@ class DLNABrowser:
         # uri -> display-only tag metadata (album, album art URL) for the
         # now-playing readout -- see track_meta_for_uri().
         self.track_meta_by_uri = {}
+        self._titles_by_uri = None
 
     @staticmethod
     def get_friendly_name(desc_url):
@@ -292,6 +327,7 @@ class DLNABrowser:
         self.cache = {}
         self.res_attrs_by_uri = {}
         self.track_meta_by_uri = {}
+        self._titles_by_uri = None
         return self._fetch_control_url()
 
     def select_server(self):
@@ -522,6 +558,88 @@ class DLNABrowser:
             logger.warning(f"Browse error on container '{container_id}' (media server may be offline): {e}")
             return []
 
+    def _uri_has_title(self, uri, title):
+        """True if the crawled library has `uri` as a track titled
+        `title`. Built from the browse cache on first use, so only
+        meaningful after warm_cache() (the app only loads playlists once
+        the crawl is done)."""
+        if self._titles_by_uri is None:
+            index = {}
+            for items in self.cache.values():
+                for kind, data in items:
+                    if kind == "file" and data.get("uri"):
+                        index.setdefault(data["uri"], set()).add(_norm_title(data.get("title")))
+            self._titles_by_uri = index
+        return _norm_title(title) in self._titles_by_uri.get(uri, ())
+
+    def _find_folder(self, container_id, name):
+        """Child folder of container_id called `name`, also looking
+        through skipped-name folders in between (up to two levels, e.g.
+        Music/Folders). Returns its id or None."""
+        frontier = [container_id]
+        for _ in range(3):
+            next_frontier = []
+            for cid in frontier:
+                for kind, item in self.browse_container(cid):
+                    if kind != "folder":
+                        continue
+                    if _norm_title(item["title"]) == _norm_title(name):
+                        return item["id"]
+                    if _norm_title(item["title"]) in PLAYLIST_SKIPPED_FOLDERS:
+                        next_frontier.append(item["id"])
+            frontier = next_frontier
+        return None
+
+    def resolve_playlist_entry(self, path_line, title, length, uri, confirm=None):
+        """Finds the current address of a saved playlist entry. Saved
+        addresses are MiniDLNA's MediaItems/<n>, and <n> is a database
+        row that changes when a file is replaced, moved or re-added, so
+        an old address can 404.
+
+          1. If the saved address still belongs to a track with this
+             title, keep it (`confirm(uri, title)`; defaults to the
+             crawled library, no network).
+          2. Otherwise browse the folder the entry was queued from (its
+             path line) and take the track with the same title -- the
+             closest length if there are several.
+
+        Returns {"status": "ok"|"fixed"|"missing", "uri", "relative_path",
+        "reason"}. "missing" keeps the saved uri/path, with the reason it
+        couldn't be matched."""
+        confirm = confirm or self._uri_has_title
+        result = {"status": "ok", "uri": uri, "relative_path": path_line, "reason": None}
+        if confirm(uri, title):
+            return result
+
+        segments = path_line.split("/")[:-1]
+        cid = "0"
+        for seg in segments:
+            cid = self._find_folder(cid, seg)
+            if cid is None:
+                result.update(status="missing", reason=f"folder '{seg}' not found")
+                return result
+
+        candidates = [
+            item for kind, item in self.browse_container(cid)
+            if kind == "file" and _norm_title(item["title"]) == _norm_title(title)
+        ]
+        if not candidates:
+            result.update(status="missing", reason="no track with that title in the folder")
+            return result
+        # The saved address is one of the same-title tracks here: keep
+        # it, even if the length can't tell several apart (entries saved
+        # before lengths were recorded have #EXTINF:-1).
+        if any(item["uri"] == uri for item in candidates):
+            return result
+        item, reason = _pick_by_length(candidates, length)
+        if item is None:
+            result.update(status="missing", reason=reason)
+            return result
+        new_file = os.path.basename(urlparse(item["uri"]).path)
+        result.update(status="fixed", uri=item["uri"],
+                      relative_path="/".join(segments + [new_file]))
+        return result
+
     def res_attrs_for_uri(self, uri):
         """The media server's <res> attributes for `uri`, or None if it
         isn't in the crawled library. Looked up by URI rather than
@@ -637,7 +755,7 @@ class DLNABrowser:
 
     def _get_relative_path(self, item_title, item_uri):
         """Reconstructs the real relative file path from browser history breadcrumbs."""
-        ignore_nodes = ("root", "music", "folders", "audio")
+        ignore_nodes = PLAYLIST_SKIPPED_FOLDERS
         path_segments = [title for (_, title) in self.history if title.lower() not in ignore_nodes]
 
         if self.current_title.lower() not in ignore_nodes:

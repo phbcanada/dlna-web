@@ -103,6 +103,12 @@ class AppState:
         # whether a renderer is currently attached. Only `session`
         # (below) comes and goes with renderer selection/loss.
         self.queue = Queue()
+        # Saved playlists store MiniDLNA addresses, which change when a
+        # file is replaced or moved; loading re-finds each entry by
+        # folder and title in the crawled library. Safe to wire before
+        # the crawl: the library-ready gate in app.py blocks playlist
+        # loads until it's done.
+        self.queue.playlist_entry_resolver = self.browser.resolve_playlist_entry
 
         # The active renderer session (GENA/polling + transport
         # commands). None whenever no renderer is selected/reachable --

@@ -22,10 +22,14 @@ rebuild, possibly a different track.
 
 Each entry also records the track's title, length (#EXTINF) and the
 folder it was queued from (the path line, built from MiniDLNA's folder
-view breadcrumbs). This script browses to that folder, finds the item
-with the same title (closest length if several), and rewrites the
-address and the path line's file name when they differ. Entries it
-can't match confidently are left alone and listed for fixing by hand.
+view breadcrumbs). The app re-finds entries this way every time it
+loads a playlist (DLNABrowser.resolve_playlist_entry()), but only in the
+queue; this script applies the same matching to the files themselves.
+An entry whose address still belongs to a track with its title is left
+as is; otherwise the script browses to its folder, finds the track with
+the same title (closest length if several), and rewrites the address
+and the path line's file name. Entries it can't match confidently are
+left alone and listed for fixing by hand.
 
 Only reports by default. --write rewrites the files, after copying each
 changed one to <name>.m3u.bak. Stop dlna-web (or at least don't save
@@ -44,44 +48,14 @@ import os
 import re
 import shutil
 import sys
-from urllib.parse import urlparse
 from xml.sax.saxutils import escape
 
 import requests
 
 from dlnabrowser import DLNABrowser
 
-# Breadcrumb names the app leaves out of saved paths (see
-# DLNABrowser._get_relative_path()), so a saved "Browse Folders/SoundCloud"
-# really lives at Browse Folders/music/SoundCloud.
-SKIPPED_FOLDERS = ("root", "music", "folders", "audio")
-
-# Lengths within this many seconds count as the same track. MiniDLNA
-# reports milliseconds and #EXTINF rounds to whole seconds.
-LENGTH_TOLERANCE = 3
-
-
 def norm(s):
     return (s or "").strip().casefold()
-
-
-def find_folder(browser, container_id, name):
-    """Child folder of container_id called `name`, also looking through
-    any skipped-name folders in between (up to two levels, e.g. Music/
-    Folders). Returns its id or None."""
-    frontier = [container_id]
-    for _ in range(3):
-        next_frontier = []
-        for cid in frontier:
-            for kind, item in browser.browse_container(cid):
-                if kind != "folder":
-                    continue
-                if norm(item["title"]) == norm(name):
-                    return item["id"]
-                if norm(item["title"]) in SKIPPED_FOLDERS:
-                    next_frontier.append(item["id"])
-        frontier = next_frontier
-    return None
 
 
 def title_search(browser, title):
@@ -123,55 +97,6 @@ def title_search(browser, title):
     return uris
 
 
-def check_entry(browser, folder_segments, title, length, old_uri):
-    """Returns ("ok", None), ("fix", file_item) or ("problem", reason)."""
-    cid = "0"
-    for seg in folder_segments:
-        cid = find_folder(browser, cid, seg)
-        if cid is None:
-            reason = f"folder '{seg}' not found"
-            break
-    else:
-        candidates = [
-            item for kind, item in browser.browse_container(cid)
-            if kind == "file" and norm(item["title"]) == norm(title)
-        ]
-        # The saved address is one of the same-title tracks in this
-        # folder: nothing to fix, even if the length can't tell several
-        # apart (playlists saved before lengths were recorded).
-        if any(item["uri"] == old_uri for item in candidates):
-            return "ok", None
-        if candidates:
-            item, reason = pick_by_length(candidates, length)
-            return ("fix", item) if item else ("problem", reason)
-        reason = "no track with that title in the folder"
-
-    # The saved path doesn't lead to the track (e.g. queued from a view
-    # other than the folder tree). If the saved address still belongs to
-    # a track with this exact title, the entry works as it is.
-    if old_uri in title_search(browser, title):
-        return "ok", None
-    return "problem", reason
-
-
-def pick_by_length(candidates, length):
-    """Returns (file_item, None) for a confident match, or (None, reason)."""
-    if length is None or length < 0:
-        if len(candidates) == 1:
-            return candidates[0], None
-        return None, f"{len(candidates)} tracks with that title and no saved length to choose by"
-
-    def diff(item):
-        d = item.get("duration_seconds")
-        return abs(d - length) if d is not None else float("inf")
-
-    best = min(candidates, key=diff)
-    if diff(best) > LENGTH_TOLERANCE:
-        got = best.get("duration_seconds")
-        return None, f"title matches but length differs (saved {length}s, found {got}s)"
-    return best, None
-
-
 def address_status(uri):
     try:
         return requests.head(uri, timeout=5).status_code
@@ -205,18 +130,21 @@ def repair_file(browser, path, write):
                 problems.append((title or s, "no #URI line -- left as is"))
             else:
                 old_uri = lines[uri_idx].strip()[len("#URI:"):].strip()
-                segments = s.split("/")[:-1]
-                status, detail = check_entry(browser, segments, title or "", length, old_uri)
-                if status == "problem":
-                    problems.append((title or s, f"{detail}; address {old_uri} answers {address_status(old_uri)}"))
-                elif status == "ok":
+                # Same matching as the app does on every playlist load,
+                # except that "does the saved address still belong to a
+                # track with this title" asks MiniDLNA's Search, since
+                # this script doesn't crawl the whole library first.
+                r = browser.resolve_playlist_entry(
+                    s, title or "", length, old_uri,
+                    confirm=lambda uri, t: uri in title_search(browser, t))
+                if r["status"] == "missing":
+                    problems.append((title or s, f"{r['reason']}; address {old_uri} answers {address_status(old_uri)}"))
+                elif r["status"] == "ok":
                     ok += 1
                 else:
-                    item = detail
-                    new_file = os.path.basename(urlparse(item["uri"]).path)
-                    print(f"  {title}\n      {old_uri}\n   -> {item['uri']}")
-                    lines[uri_idx] = f"#URI:{item['uri']}"
-                    lines[i] = "/".join(segments + [new_file])
+                    print(f"  {title}\n      {old_uri}\n   -> {r['uri']}")
+                    lines[uri_idx] = f"#URI:{r['uri']}"
+                    lines[i] = r["relative_path"]
                     fixed += 1
                     changed = True
             title, length, uri_idx = None, None, None

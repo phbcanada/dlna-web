@@ -201,11 +201,19 @@ MiniDLNA's database, so when a file is replaced, moved or re-added it gets
 a new number and the playlist entry starts returning 404 (the renderer is
 handed an address with nothing behind it and stops at once).
 
-`repair_playlists.py` fixes those entries. For each one it browses to the
-folder the track was queued from (the entry's path line), finds the track
-with the same title -- the closest length if there are several -- and
-rewrites the address when it has changed. Entries it can't match
-confidently are left alone and listed.
+**Loading a playlist handles this automatically.** For each entry, the app
+checks that the saved address still belongs to a track with that title in
+the library crawled at startup. If it doesn't, the app browses to the
+folder the track was queued from (the entry's path line) and takes the
+track with the same title -- the closest length if there are several.
+Only the queue gets the current address; the `.m3u` file is left as it
+is until you save the playlist again. The log shows each entry that was
+re-pointed (`'<title>' has moved: <old> -> <new>`), and a WARNING for any
+it couldn't find, which then loads with its saved address as before.
+
+`repair_playlists.py` applies the same matching to the files themselves,
+so they're correct without having to load and re-save each one. Entries
+it can't match confidently are left alone and listed.
 
 ```bash
 cd /home/pi/dlna-web
@@ -352,9 +360,6 @@ the files, `sudo systemctl start dlna-web`.
   (re-running `warm_cache()` on demand rather than only at startup) would
   be a natural addition if the library changes often enough for that to
   matter.
-- **Playlists store MiniDLNA's item numbers**, which change when files are
-  replaced or moved (see "Repairing saved playlists"). Resolving entries
-  by folder and title when a playlist loads would make them survive that.
 - No auth. Fine on a trusted home LAN; if you ever expose this beyond your
   LAN, put it behind a reverse proxy with auth in front.
 

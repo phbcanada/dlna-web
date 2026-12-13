@@ -230,6 +230,14 @@ class Queue:
         # can't quietly start the queue over again.
         self.cycle_active = False
 
+        # Called by load_playlist() for each saved entry as
+        # (relative_path, title, length_seconds, uri) and returns the
+        # dict DLNABrowser.resolve_playlist_entry() does. Set by AppState
+        # to the browser's resolver; left None by the CLI, which loads
+        # saved addresses as they are. A callback rather than a browser
+        # reference so this module stays renderer/library independent.
+        self.playlist_entry_resolver = None
+
     # ------------------------------------------------------------------
     # Web-facing helpers
     # ------------------------------------------------------------------
@@ -575,6 +583,43 @@ class Queue:
             logger.warning(f"Failed to save playlist '{playlist_name}': {e}")
             return False
 
+    def _resolve_playlist_entries(self, playlist_name, tracks):
+        """Points each loaded entry at its track's current address (see
+        DLNABrowser.resolve_playlist_entry()). Changes only the tracks
+        going into the queue, never the .m3u file: the next save writes
+        the current addresses. An entry that can't be matched keeps its
+        saved address, so it behaves exactly as before this existed."""
+        if not self.playlist_entry_resolver:
+            return
+        fixed = missing = 0
+        for track in tracks:
+            try:
+                r = self.playlist_entry_resolver(
+                    track['relative_path'], track['title'],
+                    track.get('duration_seconds'), track['uri'])
+            except Exception as e:
+                logger.warning(f"Playlist '{playlist_name}': could not check '{track['title']}': {e}")
+                continue
+            if r["status"] == "fixed":
+                logger.info(
+                    f"Playlist '{playlist_name}': '{track['title']}' has moved: "
+                    f"{track['uri']} -> {r['uri']}"
+                )
+                track['uri'] = r['uri']
+                track['relative_path'] = r['relative_path']
+                fixed += 1
+            elif r["status"] == "missing":
+                logger.warning(
+                    f"Playlist '{playlist_name}': '{track['title']}' not found in the library "
+                    f"({r['reason']}) -- keeping its saved address {track['uri']}"
+                )
+                missing += 1
+        if fixed or missing:
+            logger.info(
+                f"Playlist '{playlist_name}': {fixed} entr{'y' if fixed == 1 else 'ies'} updated to "
+                f"current addresses, {missing} not found. Save the playlist to keep the updates."
+            )
+
     def load_playlist(self, playlist_name):
         """Loads and appends tracks from a local M3U file back into the active play queue."""
         save_dir = os.path.expanduser("~/.playlists")
@@ -623,6 +668,7 @@ class Queue:
                         current_duration = None
 
             if new_tracks:
+                self._resolve_playlist_entries(playlist_name, new_tracks)
                 with self.lock:
                     initial_empty = len(self.queue) == 0
                     self.queue.extend(new_tracks)
