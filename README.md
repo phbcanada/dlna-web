@@ -193,6 +193,29 @@ order), and the same list serves both linear and shuffle playback.
   reindexed, so deleting an unrelated track can't change what counts as
   played.
 
+## Repairing saved playlists
+
+Saved playlists (`~/.playlists/*.m3u`) store each track's MiniDLNA address,
+`http://<server>/MediaItems/<n>.<ext>`. `<n>` is just the item's row in
+MiniDLNA's database, so when a file is replaced, moved or re-added it gets
+a new number and the playlist entry starts returning 404 (the renderer is
+handed an address with nothing behind it and stops at once).
+
+`repair_playlists.py` fixes those entries. For each one it browses to the
+folder the track was queued from (the entry's path line), finds the track
+with the same title -- the closest length if there are several -- and
+rewrites the address when it has changed. Entries it can't match
+confidently are left alone and listed.
+
+```bash
+cd /home/pi/dlna-web
+export MEDIA_SERVER_DESC_URL=http://127.0.0.1:8200/rootDesc.xml
+venv/bin/python repair_playlists.py              # report only
+venv/bin/python repair_playlists.py --write      # apply; keeps <name>.m3u.bak
+```
+
+Don't save or add to playlists from the web UI while `--write` runs.
+
 ## Running it as a boot-time service (recommended for the Pi)
 
 The command above uses Flask's built-in dev server, which is fine for
@@ -329,6 +352,9 @@ the files, `sudo systemctl start dlna-web`.
   (re-running `warm_cache()` on demand rather than only at startup) would
   be a natural addition if the library changes often enough for that to
   matter.
+- **Playlists store MiniDLNA's item numbers**, which change when files are
+  replaced or moved (see "Repairing saved playlists"). Resolving entries
+  by folder and title when a playlist loads would make them survive that.
 - No auth. Fine on a trusted home LAN; if you ever expose this beyond your
   LAN, put it behind a reverse proxy with auth in front.
 
