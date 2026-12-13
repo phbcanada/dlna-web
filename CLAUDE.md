@@ -19,7 +19,7 @@ export MEDIA_SERVER_DESC_URL=http://127.0.0.1:8200/rootDesc.xml
 python app.py            # or: python app.py --port 8080
 
 # Production-style run (what systemd uses)
-venv/bin/waitress-serve --host=0.0.0.0 --port=8080 app:app
+venv/bin/waitress-serve --host=0.0.0.0 --port=8080 --threads=8 app:app
 
 # Syntax check (standard first verification step)
 python -m py_compile *.py
@@ -48,7 +48,7 @@ There is no committed test suite and no linter config.
 | `config.py` | JSON settings: `renderer_desc_url`, `active_playlist`. |
 | `controller.py`, `main.py` | Original CLI. Keep it working; don't break the `PlayQueue` facade. |
 | `templates/index.html`, `static/app.js`, `static/style.css` | Vanilla JS/CSS frontend. No build step, no framework. |
-| `dlna-web.service` | systemd unit (waitress, `append:` log redirection; see comments for why). |
+| `dlna-web.service` | systemd unit (waitress with `--threads=8` because each open SSE stream holds a thread, `append:` log redirection; see comments for why). |
 
 Key invariants:
 
@@ -93,5 +93,4 @@ Key invariants:
 ## Open items (check status with Paul before acting)
 
 - **Occasional renderer disconnects around midnight.** Cause unknown. Candidates: Pi scheduled timers, router maintenance windows, GGMM idle/standby. The next step is evidence (an overnight independent ping test or logging), not a fix.
-- **Waitress SSE thread starvation.** Each open `/api/stream` holds a waitress thread permanently; the default pool is 4 and the service doesn't pass `--threads`. Raising it to 8 is a one-line change, but Paul wants SSE connection-count logging to confirm the problem first. Not urgent.
 - **AirPlay output** has been researched (pyatv, cliraop/libraop, airbridge as reference). A small relay using cliraop as a subprocess looked tractable. No decision has been made.

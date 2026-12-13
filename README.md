@@ -209,6 +209,10 @@ on the Pi. Gunicorn's default multi-*process* model would give each
 worker its own out-of-sync copy of the renderer state, so if you use
 gunicorn instead, keep it to a single worker.
 
+The service passes `--threads=8` because every open tab holds one thread
+for its live-update stream; waitress's default pool of 4 ran short with
+two or three tabs open, and other requests queued behind them.
+
 1. **Put the project somewhere permanent**, e.g. `/home/pi/dlna-web`
    (adjust the paths below if you use a different location or username).
 
@@ -222,7 +226,7 @@ gunicorn instead, keep it to a single worker.
 3. **Test it manually first:**
    ```bash
    MEDIA_SERVER_DESC_URL=http://127.0.0.1:8200/rootDesc.xml \
-     venv/bin/waitress-serve --host=0.0.0.0 --port=8080 app:app
+     venv/bin/waitress-serve --host=0.0.0.0 --port=8080 --threads=8 app:app
    ```
    Open `http://<pi-ip>:8080/` and confirm it works, then `Ctrl+C`.
 

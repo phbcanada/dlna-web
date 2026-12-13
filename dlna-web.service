@@ -70,7 +70,12 @@ Type=simple
 User=pi
 Group=pi
 WorkingDirectory=/home/pi/dlna-web
-ExecStart=/home/pi/dlna-web/venv/bin/waitress-serve --host=0.0.0.0 --port=8080 app:app
+# --threads=8: each open browser tab holds one waitress thread for its
+# /api/stream (SSE) connection for as long as it's open. With waitress's
+# default of 4, two or three tabs left too few threads for ordinary
+# requests and clicks queued up (the log showed "Task queue depth is 3"
+# with 3 streams open on 2026-12-12).
+ExecStart=/home/pi/dlna-web/venv/bin/waitress-serve --host=0.0.0.0 --port=8080 --threads=8 app:app
 
 # Required: the media server to index and browse. No runtime picker for
 # this anymore -- it's fixed for the life of the service.
