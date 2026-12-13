@@ -38,11 +38,14 @@ same time.
 """
 import argparse
 import glob
+import html
 import logging
 import os
+import re
 import shutil
 import sys
 from urllib.parse import urlparse
+from xml.sax.saxutils import escape
 
 import requests
 
@@ -81,19 +84,78 @@ def find_folder(browser, container_id, name):
     return None
 
 
-def resolve(browser, folder_segments, title, length):
-    """Returns (file_item, None) for a confident match, or (None, reason)."""
+def title_search(browser, title):
+    """URIs of items MiniDLNA's own Search finds with exactly this title,
+    anywhere in the library. Used only to confirm a saved address: a
+    miss just means "can't confirm", never "wrong"."""
+    # MiniDLNA's exact match (dc:title = "...") misses titles containing
+    # "&" however it's escaped, but "contains" works. So search for the
+    # longest stretch of the title free of characters needing escaping,
+    # then keep only exact title matches below.
+    fragment = max(re.split(r'[&<>"\\]', title), key=len).strip()
+    if not fragment:
+        return set()
+    criteria = escape(f'dc:title contains "{fragment}"')
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<s:Envelope xmlns:s="{browser.NS_SOAP}" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        f'<s:Body><u:Search xmlns:u="{browser.NS_CD}"><ContainerID>0</ContainerID>'
+        f'<SearchCriteria>{criteria}</SearchCriteria><Filter>*</Filter>'
+        '<StartingIndex>0</StartingIndex><RequestedCount>200</RequestedCount>'
+        '<SortCriteria></SortCriteria></u:Search></s:Body></s:Envelope>'
+    )
+    headers = {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPACTION": f'"{browser.NS_CD}#Search"',
+    }
+    try:
+        r = requests.post(browser.control_url, data=body.encode("utf-8"), headers=headers, timeout=10)
+        r.raise_for_status()
+    except requests.RequestException:
+        return set()
+    didl = html.unescape(r.text)
+    uris = set()
+    for block in re.findall(r"<item\b.*?</item>", didl, re.DOTALL):
+        t = re.search(r"<dc:title>(.*?)</dc:title>", block, re.DOTALL)
+        u = re.search(r"<res[^>]*>([^<]+)</res>", block)
+        if t and u and norm(html.unescape(t.group(1))) == norm(title):
+            uris.add(u.group(1).strip())
+    return uris
+
+
+def check_entry(browser, folder_segments, title, length, old_uri):
+    """Returns ("ok", None), ("fix", file_item) or ("problem", reason)."""
     cid = "0"
     for seg in folder_segments:
         cid = find_folder(browser, cid, seg)
         if cid is None:
-            return None, f"folder '{seg}' not found"
-    candidates = [
-        item for kind, item in browser.browse_container(cid)
-        if kind == "file" and norm(item["title"]) == norm(title)
-    ]
-    if not candidates:
-        return None, "no track with that title in the folder"
+            reason = f"folder '{seg}' not found"
+            break
+    else:
+        candidates = [
+            item for kind, item in browser.browse_container(cid)
+            if kind == "file" and norm(item["title"]) == norm(title)
+        ]
+        # The saved address is one of the same-title tracks in this
+        # folder: nothing to fix, even if the length can't tell several
+        # apart (playlists saved before lengths were recorded).
+        if any(item["uri"] == old_uri for item in candidates):
+            return "ok", None
+        if candidates:
+            item, reason = pick_by_length(candidates, length)
+            return ("fix", item) if item else ("problem", reason)
+        reason = "no track with that title in the folder"
+
+    # The saved path doesn't lead to the track (e.g. queued from a view
+    # other than the folder tree). If the saved address still belongs to
+    # a track with this exact title, the entry works as it is.
+    if old_uri in title_search(browser, title):
+        return "ok", None
+    return "problem", reason
+
+
+def pick_by_length(candidates, length):
+    """Returns (file_item, None) for a confident match, or (None, reason)."""
     if length is None or length < 0:
         if len(candidates) == 1:
             return candidates[0], None
@@ -144,12 +206,13 @@ def repair_file(browser, path, write):
             else:
                 old_uri = lines[uri_idx].strip()[len("#URI:"):].strip()
                 segments = s.split("/")[:-1]
-                item, reason = resolve(browser, segments, title or "", length)
-                if item is None:
-                    problems.append((title or s, f"{reason}; address {old_uri} answers {address_status(old_uri)}"))
-                elif item["uri"] == old_uri:
+                status, detail = check_entry(browser, segments, title or "", length, old_uri)
+                if status == "problem":
+                    problems.append((title or s, f"{detail}; address {old_uri} answers {address_status(old_uri)}"))
+                elif status == "ok":
                     ok += 1
                 else:
+                    item = detail
                     new_file = os.path.basename(urlparse(item["uri"]).path)
                     print(f"  {title}\n      {old_uri}\n   -> {item['uri']}")
                     lines[uri_idx] = f"#URI:{item['uri']}"
