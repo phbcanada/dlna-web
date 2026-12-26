@@ -882,7 +882,15 @@ async function refreshQueue() {
 }
 
 el("queue-clear-btn").addEventListener("click", async () => {
-  try { await apiPost("/api/queue/clear"); } catch (e) { toast(e.message, true); }
+  try {
+    // Render from the response, same pattern as removeFromQueue: a tab
+    // left open overnight can have a dead event stream, and then the
+    // queue_status event that would empty the panel never arrives.
+    const data = await apiPost("/api/queue/clear");
+    renderQueue(data);
+  } catch (e) {
+    toast(e.message, true);
+  }
 });
 
 // ---------------------------------------------------------------------
