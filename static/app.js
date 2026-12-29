@@ -1340,11 +1340,20 @@ async function addToActivePlaylist(idx) {
 // ---------------------------------------------------------------------
 let activeEventSource = null;
 
+const STREAM_CHECK_INTERVAL_MS = 5000;
+const STREAM_SILENT_MS = 40000;     // the server sends something at least every 15s
+const STREAM_SUSPENDED_MS = 30000;
+let lastStreamMessageAt = 0;
+let lastVisibleCheckAt = Date.now();
+
 function connectStream() {
+  if (activeEventSource) activeEventSource.close();
   const src = new EventSource("/api/stream");
   activeEventSource = src;
+  lastStreamMessageAt = Date.now();
 
   src.onmessage = (evt) => {
+    lastStreamMessageAt = Date.now();
     let payload;
     try { payload = JSON.parse(evt.data); } catch (e) { return; }
 
@@ -1432,6 +1441,31 @@ function connectStream() {
   };
 }
 
+// Replaces a stream that can't be trusted any more; onopen then resyncs
+// everything. EventSource's own reconnect isn't enough: it gives up for
+// good after some errors, and doesn't notice a connection that died
+// silently (e.g. while the computer slept).
+//
+// The check time deliberately doesn't advance while the tab is hidden, so
+// a large gap means the tab was hidden or the computer was asleep. That
+// forces a reconnect even if the stream still looks alive: the server
+// drops the oldest events for a client that isn't reading, so what is
+// still buffered may be out of date.
+function checkStream() {
+  if (document.visibilityState !== "visible") return;
+  const now = Date.now();
+  const suspended = now - lastVisibleCheckAt > STREAM_SUSPENDED_MS;
+  lastVisibleCheckAt = now;
+  if (
+    suspended ||
+    !activeEventSource ||
+    activeEventSource.readyState === EventSource.CLOSED ||
+    now - lastStreamMessageAt > STREAM_SILENT_MS
+  ) {
+    connectStream();
+  }
+}
+
 // Explicitly close the SSE connection before the page is navigated away
 // from -- otherwise it's left open indefinitely, since nothing else
 // ever closes it. This is just good hygiene (don't leave a stream
@@ -1452,6 +1486,12 @@ window.addEventListener("pagehide", () => {
   }
 });
 
+// The counterpart to pagehide: a page restored from bfcache resumes with
+// the stream closed above and doesn't run init() again.
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) checkStream();
+});
+
 // A tab returning to the foreground is the actual signal that matters
 // for the "left the queue stale after a while backgrounded" case (e.g.
 // iPad Safari, switching apps for a stretch while tracks keep playing) --
@@ -1461,6 +1501,7 @@ window.addEventListener("pagehide", () => {
 // notices promptly. refreshStatus() is cheap and safe to call redundantly.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    checkStream();
     refreshStatus();
     resyncLogs();
   }
@@ -1575,6 +1616,7 @@ function startLibraryStatusPolling() {
   // and the "library_status" event can reveal the app as soon as it's
   // ready without waiting on the poll interval below.
   connectStream();
+  setInterval(checkStream, STREAM_CHECK_INTERVAL_MS);
 
   const initial = await checkLibraryStatus();
   if (initial && initial.ready) {

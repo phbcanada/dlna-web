@@ -598,7 +598,10 @@ def api_stream():
                     payload = q.get(timeout=15)
                     yield f"data: {json.dumps(payload)}\n\n"
                 except Exception:
-                    yield ": keepalive\n\n"
+                    # A real event rather than an SSE comment: comments are
+                    # invisible to page JS, and app.js's checkStream() needs
+                    # to tell a quiet stream from a dead one.
+                    yield 'data: {"type": "keepalive"}\n\n'
         finally:
             events.unsubscribe(q)
             logger.info(f"SSE stream closed for {client} -- {events.subscriber_count()} open.")
